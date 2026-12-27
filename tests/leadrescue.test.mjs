@@ -1,0 +1,68 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {emptyAccount,offers,transition,nextAnniversary,visibleAccount,currentAccount,cleanDomain,day} from '../lib/plans.ts'
+import {compare,readCSV,csvFor,sampleResult} from '../lib/audit.ts'
+const now=Date.parse('2026-01-31T10:00:00Z')
+const choose=(plan,acc=emptyAccount(),at=now)=>transition(acc,{type:'switch',plan},at)
+const audit=(a,n=1,domain='example.com',at=now+1)=>transition(a,{type:'audit',report:{total:n,matched:n,missing:0,duplicate:0,invalid:0,domain}},at)
+test('The requested USD subscription prices and allowances',()=>{
+ assert.deepEqual(offers.map(o=>[o.id,o.price,o.sites,o.limit]),[['starter',9,1,1000],['professional',29,5,10000],['agency',99,25,50000]])
+ assert.throws(()=>choose('trial'))
+ assert.throws(()=>audit(emptyAccount()))
+})
+for(const o of offers)test(o.name+' enforces website and enquiry quotas',()=>{
+ let a=choose(o.id)
+ for(let i=0;i<o.sites;i++)a=audit(a,1,'client'+i+'.example')
+ assert.throws(()=>audit(a,1,'extra.example'),/website limit/)
+ a=audit(a,o.limit-o.sites,'client0.example')
+ assert.equal(a.used,o.limit)
+ assert.throws(()=>audit(a,1,'client0.example'),/enquiry limit/)
+})
+test('Switching preserves dates and usage and blocks an over-limit downgrade',()=>{
+ const a=audit(choose('starter'),970)
+ const b=choose('professional',a,now+200)
+ const c=choose('agency',b,now+300)
+ assert.equal(c.used,970)
+ assert.equal(c.next,a.next)
+ assert.equal(choose('starter',c).used,970)
+ assert.throws(()=>choose('starter',audit(c,31)),/exceeds/)
+ assert.throws(()=>choose('starter',audit(c,1,'new.com')),/exceeds/)
+})
+test('Cancellation, undo and monthly rollover preserve original renewal day',()=>{
+ const a=audit(choose('agency'),3)
+ const b=transition(a,{type:'cancel'},now+600)
+ assert.equal(currentAccount(b,b.next-1).plan,'agency')
+ assert.equal(currentAccount(b,b.next).plan,null)
+ const c=transition(b,{type:'resume'},now+700)
+ const d=currentAccount(c,c.next)
+ assert.equal(d.plan,'agency');assert.equal(d.used,0);assert.equal(d.domains.length,0)
+ assert.equal(new Date(c.next).toISOString(),'2026-02-28T10:00:00.000Z')
+ assert.equal(new Date(d.next).toISOString(),'2026-03-31T10:00:00.000Z')
+ assert.equal(new Date(nextAnniversary(now,Date.parse('2028-02-01'))).toISOString(),'2028-02-29T10:00:00.000Z')
+})
+test('History access follows the current tier',()=>{
+ const a=audit(choose('starter'))
+ assert.equal(visibleAccount(a,now+8*day).audits.length,0)
+ assert.equal(visibleAccount(choose('professional',a),now+8*day).audits.length,1)
+ assert.equal(visibleAccount(choose('agency',a),now+150*day).audits.length,1)
+})
+test('Website normalization and inconsistent count checks',()=>{
+ assert.equal(cleanDomain('https://www.ACME.com/get-quote'),'acme.com')
+ assert.equal(cleanDomain('test@example.com'),'')
+ assert.equal(cleanDomain('localhost'),'')
+ assert.throws(()=>audit(choose('starter'),-1))
+})
+test('BOM, case, duplicates, invalid rows, multiline quotes, and delimiters',()=>{
+ const a=readCSV('\uFEFF"Last, first";"E-mail address"\r\n"Li,\n""R""";a@b.co\r\nB;A@b.co\r\nC;C@d.com\r\nD;bad','web.csv')
+ const b=readCSV('Email,Name\nA@B.CO,B','crm.csv')
+ const r=compare(a,b,'example.com')
+ assert.deepEqual(r.missing,['c@d.com'])
+ assert.deepEqual(r.matched,['a@b.co'])
+ assert.equal(r.report.invalid,1);assert.equal(r.report.duplicate,1)
+ assert.throws(()=>readCSV('a,b\n"unfinished','bad.csv'),/unclosed/)
+ assert.throws(()=>compare(a,readCSV('email\ninvalid','b.csv'),'test.com'),/valid email/)
+})
+test('Sample counts and safe CSV downloads',()=>{
+ assert.equal(sampleResult().report.missing,3)
+ assert.match(csvFor(['=test@example.com']),/"'=test/)
+})
